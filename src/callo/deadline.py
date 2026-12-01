@@ -9,6 +9,7 @@ the next chunk.
 """
 from __future__ import annotations
 
+import itertools
 import math
 import os
 import re
@@ -21,7 +22,8 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 ALPHA = 0.5                     # the share of the time left one chunk may plan to use
-N_MIN = 4                       # from chunk 1 on, a chunk this short is not worth its overhead: close
+N_MIN = 4                       # from chunk 1 on, a chunk of this many tokens is always worth its overhead
+WORTH = 8.0                     # a shorter chunk is worth it when its decode time is at least this many ô
 C_MAX = 256                     # the largest chunk
 SIM_OVERHEAD_MS = 5.0           # ô in calibrate's simulation (single-stream, no stall allowance)
 MAX_DEADLINE_MS = 600_000       # think_deadline_ms and --think-deadline range over 0..600000
@@ -84,15 +86,24 @@ def feasible(left_ms: float, e: Estimate) -> bool:
     return left_ms >= e.prefill_ms + e.overhead_ms + e.stall_ms + e.step_ms
 
 
+def min_chunk(e: Estimate) -> int:
+    """n_min, the shortest continuation chunk worth its overhead: N_MIN tokens, or fewer once that many tokens' decode
+    time reaches WORTH x ô, so min(N_MIN, ceil(WORTH * ô / d̂)), at least 1. At ô = 5 ms it is 4 tokens above 75
+    tokens/s, 3 down to 50, 2 down to 25 and 1 below that. Up to 0.3.1 it was 4 at every speed, which gave up about
+    8 x d̂ ms at the end of the share: over half of a 1.5 s deadline at 8 tokens/s."""
+    need = WORTH * e.overhead_ms / max(e.step_ms, 1e-6)
+    return N_MIN if need >= N_MIN else max(1, math.ceil(need))
+
+
 def chunk_size(i: int, k: int, cap: int, left_ms: float, e: Estimate) -> int:
     """n_i = min(B - k, C_max, floor(alpha * (R_i - P̂·[i=0] - ô - G_i) / d̂)). Chunk 0 is at least 1 (step 2
-    passed). From chunk 1 on, a time-bound n below n_min is 0: close with `deadline` at k. The cap alone never closes
-    with `deadline`: two tokens left under the cap with time to spare is a 2-token chunk."""
+    passed). From chunk 1 on, a time-bound n below n_min (`min_chunk`) is 0: close with `deadline` at k. The cap alone
+    never closes with `deadline`: two tokens left under the cap with time to spare is a 2-token chunk."""
     room = left_ms - (e.prefill_ms if i == 0 else 0.0) - e.overhead_ms - e.stall_ms - e.probe_ms
     by_time = math.floor(ALPHA * room / max(e.step_ms, 1e-6))
     if i == 0:
         return max(1, min(cap - k, C_MAX, by_time))
-    if by_time < N_MIN:
+    if by_time < min_chunk(e):
         return 0
     return min(cap - k, C_MAX, by_time)
 
@@ -319,6 +330,7 @@ READS_WINDOW = 64               # r is learned over the last 64 readouts after a
 RESID_WINDOW = 64               # s95_resid over the last 64 continuation chunks
 LIVE_MIN = 8                    # a learned value replaces its seed after 8 live samples
 RECENT_S = 2.0                  # chunk 0's d̂ is the window median over the chunks finished in the last 2 s
+STALE_STEPS = 8                 # with none that recent, the window's last 8 steps stand in for them
 STEP_CAP = 3.0                  # a question's d̂ is capped at 3 x the server window's median
 LAST_STEPS = 3                  # a question's d̂ is the median of its last 3 chunks
 PREFILL_MIN_N = 32              # P̂'s rate learns from chunk 0s that prefilled more than 32 tokens
@@ -357,11 +369,15 @@ class Estimators:
     - d̂: per question, the median of its last 3 chunks' (prompt_ms + predicted_ms) / n (a continuation's first token is
       decoded in its prompt phase; chunk 0's prompt phase is the prefill, so it counts predicted_ms / (n - 1): a
       1-token chunk 0 measures none), capped at 3 x
-      the server window's median; chunk 0 takes the window median over the chunks finished in the last 2 s, else the
-      profile's `decode_ms_per_token.p50`, else 30 ms.
-    - P̂: the uncached tokens x the EWMA of chunk-0 prompt_ms / prompt_n (prompt_n > 32); before 8, the profile's
-      `prefill_ms_per_token.p95`, else 2 ms. The uncached tokens are the prompt's length, unless the slot's cache is
-      measured to behave like pure attention (`uncached`).
+      the server window's median; chunk 0 takes the window median over the chunks finished in the last 2 s. With none
+      that recent (requests further apart than that), the slower of the median of the window's last 8 steps and the
+      profile's `decode_ms_per_token.p50`: what the server last measured outranks the profile's single-stream figure
+      only when it is slower, because a chunk 0 sized too small costs one more chunk and one sized too large misses
+      the deadline. With an empty window, the profile's p50, else 30 ms.
+    - P̂: the uncached tokens x the EWMA of prompt_ms / prompt_n (prompt_n > 32) over the chunk 0s and the first
+      passes of the budget-0 text readouts (`add_prefill`; the readouts are what lets a server that only ever falls
+      back measure its prefill); before 8, the profile's `prefill_ms_per_token.p95`, else 2 ms. The uncached tokens
+      are the prompt's length, unless the slot's cache is measured to behave like pure attention (`uncached`).
     - ô: the EWMA of wall - prompt_ms - predicted_ms; before 8 chunks, 5 ms.
     - G_i = S_known + s95_resid: the prefill callo dispatched on the OTHER reserved slots and has not seen finish,
       plus the p95 of the residual stall over the last 64 continuation chunks (0 before 8 of them). Chunk 0s never
@@ -490,13 +506,17 @@ class Estimators:
         return statistics.median(s for _, s in self._steps) if self._steps else None
 
     def step_seed(self) -> float:
-        """Chunk 0's d̂."""
+        """Chunk 0's d̂ (the class docstring's rule)."""
         now = self._clock()
         with self._lock:
             recent = [s for t, s in self._steps if now - t <= RECENT_S]
+            last = [s for _, s in itertools.islice(reversed(self._steps), STALE_STEPS)]
         if recent:
             return statistics.median(recent)
-        return _p(self._latency, "decode_ms_per_token", "p50") or DEFAULT_STEP_MS
+        seed = _p(self._latency, "decode_ms_per_token", "p50")
+        if last:
+            return max(statistics.median(last), seed or 0.0)
+        return seed or DEFAULT_STEP_MS
 
     def step_for(self, question_steps: Sequence[float]) -> float:
         """A later chunk's d̂: the median of the question's last 3 per-token times, capped at 3 x the window median."""
@@ -601,14 +621,24 @@ class Estimators:
                 self._overheads.append(o)
                 self._overhead_ewma = o if self._overhead_ewma is None else \
                     (1 - EWMA) * self._overhead_ewma + EWMA * o
-            if i == 0 and c.prompt_n is not None and c.prompt_n > PREFILL_MIN_N and pm > 0:
-                rate = pm / c.prompt_n
-                self._prefills.append(rate)
-                self._prefill_ewma = rate if self._prefill_ewma is None else \
-                    (1 - EWMA) * self._prefill_ewma + EWMA * rate
+            if i == 0:
+                self._add_prefill_locked(c.prompt_n, pm)
             if step is not None:
                 self._steps.append((now, step))
         return step
+
+    def add_prefill(self, prompt_n: int | None, prompt_ms: float | None) -> None:
+        """One measured prefill outside a chunk 0: the first pass of a budget-0 text readout. The same quantity as a
+        chunk 0's prompt phase (server-side ms per token evaluated), so it feeds the same window."""
+        with self._lock:
+            self._add_prefill_locked(prompt_n, float(prompt_ms or 0.0))
+
+    def _add_prefill_locked(self, prompt_n: int | None, prompt_ms: float) -> None:
+        if prompt_n is None or prompt_n <= PREFILL_MIN_N or not prompt_ms > 0:
+            return
+        rate = prompt_ms / prompt_n
+        self._prefills.append(rate)
+        self._prefill_ewma = rate if self._prefill_ewma is None else (1 - EWMA) * self._prefill_ewma + EWMA * rate
 
     def add_chunk0_prompt(self, slot: int | None, prompt: Sequence[int], prompt_n: int | None) -> None:
         """The pure-attention evidence: did chunk 0's prompt_n match len(prompt) - LCP(prompt, the slot's last

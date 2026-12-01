@@ -35,6 +35,21 @@ No keep-alive; every response is close-delimited, so a client that half-closes i
 the request gets no response. Chunked request bodies get 411. Requests carrying `X-Conversation-Id` (resumable
 streams) are not cancelled on disconnect; use `DELETE /v1/stream`.
 
+### Stalled clients are dropped
+
+A client holds a handler thread, a descriptor and, once routed, a slot. Callo drops one that stalls:
+
+- **30 s without a byte** while Callo reads its request line, headers or body. A stalled body gets a 408; a stalled
+  request line or header block is closed with no reply.
+- **120 s on one write** of the reply: a client that stays connected but stops reading (a paused agent). Closing it
+  aborts the generation upstream and frees the slot.
+
+Both are counted in `/callo/stats` `counters.client_timeouts`. Neither bounds the request: the wait for the upstream's
+answer is on the upstream socket, so a generation of any length is unaffected. The timeouts are fixed (no flag).
+They are per read and per write, so a client that trickles a byte every few seconds is not dropped.
+
+Callo queues up to 128 connections that arrive faster than it accepts them (the OS may cap that lower).
+
 ### Cancelling a non-streaming request can lag
 
 Callo shuts the upstream socket as soon as a client disconnects, but llama-server notices a closed NON-streaming

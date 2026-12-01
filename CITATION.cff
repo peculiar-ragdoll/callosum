@@ -9,8 +9,8 @@ abstract: >-
 authors:
   - given-names: Saga
     family-names: Ishtardottir
-version: 0.3.1
-date-released: "2026-10-15"
+version: 0.3.2
+date-released: "2026-12-01"
 license: Apache-2.0
 repository-code: "https://github.com/peculiar-ragdoll/callosum"
 url: "https://github.com/peculiar-ragdoll/callosum"

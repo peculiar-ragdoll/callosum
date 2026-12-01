@@ -151,7 +151,16 @@ def _gen_error(status: int, raw: bytes) -> Exception:
     return UpstreamUnavailable(f"upstream HTTP {status} on the deliberate generation: {text}")
 
 
-def _top_logprobs(resp: Mapping, *, greedy: bool = True, reasks: int = 0) -> TopLogprobs:
+def _prefill(resp: Mapping) -> tuple[int, float] | None:
+    """(timings.prompt_n, timings.prompt_ms) of a reply when it reports both, for `TopLogprobs.prefill`."""
+    t = resp.get("timings")
+    n, ms = (_int(t.get("prompt_n")), t.get("prompt_ms")) if isinstance(t, dict) else (None, None)
+    if n is None or isinstance(ms, bool) or not isinstance(ms, (int, float)):
+        return None
+    return n, float(ms)
+
+
+def _top_logprobs(resp: Mapping, *, greedy: bool = True, reasks: int = 0, timed: Mapping | None = None) -> TopLogprobs:
     """The pass's top-k dump. `greedy`: the reply's pick is the pass's raw argmax (a temperature-0 pass on the pinned
     neutral chain, not re-asked with a ban), so a `stop_type` "eos" names the end-of-generation token the walk must
     never step past (`TopLogprobs.eog_id`, the sampled `completion_probabilities[0].id`)."""
@@ -166,7 +175,8 @@ def _top_logprobs(resp: Mapping, *, greedy: bool = True, reasks: int = 0) -> Top
             f"completion_probabilities[0] has no 'top_logprobs': {list(cp[0])[:8]} "
             "(is post_sampling_probs set? that yields linear 'top_probs' instead)")
     eog = _int(cp[0].get("id")) if greedy and resp.get("stop_type") == "eos" else None
-    return TopLogprobs(((int(e["id"]), float(e["logprob"])) for e in top), eog_id=eog, reasks=reasks)
+    return TopLogprobs(((int(e["id"]), float(e["logprob"])) for e in top), eog_id=eog, reasks=reasks,
+                       prefill=_prefill(timed) if timed is not None else None)
 
 
 def _int(v: Any) -> int | None:
@@ -179,7 +189,7 @@ def _mm_result(resp: Mapping, probs: Mapping | None = None, *, greedy: bool = Tr
     t = resp.get("timings")
     t = t if isinstance(t, dict) else {}
     ms = t.get("prompt_ms")
-    return MMResult(_top_logprobs(resp if probs is None else probs, greedy=greedy, reasks=reasks),
+    return MMResult(_top_logprobs(resp if probs is None else probs, greedy=greedy, reasks=reasks, timed=resp),
                     _int(resp.get("tokens_evaluated")), _int(t.get("cache_n")), _int(t.get("prompt_n")),
                     float(ms) if isinstance(ms, (int, float)) and not isinstance(ms, bool) else None)
 
@@ -292,10 +302,11 @@ class LlamaCppForwardScorer:
         """The plain pass. `cache_prompt` is `--cache`; `delimiter` (the engine's validated user-turn delimiter)
         is sent only under `--cache`, so with the cache off the payload is the uncached one, and a None delimiter
         (none derived) leaves the cached payload as it was before the delimiter was sent."""
-        _, probs, reasks = self._read(self._pass_payload(
+        first, probs, reasks = self._read(self._pass_payload(
             list(tokens), top_k=top_k, id_slot=id_slot, cache=self._cache_prompt,
             delimiter=delimiter if self._cache_prompt else None))
-        return _top_logprobs(probs, greedy=self._greedy and not reasks, reasks=reasks)
+        # the timings are `first`'s, the pass's own reply, also when a re-ask supplied the probabilities
+        return _top_logprobs(probs, greedy=self._greedy and not reasks, reasks=reasks, timed=first)
 
     def detokenize(self, tokens: Sequence[int]) -> str:
         """`/detokenize` on the WHOLE sequence, so multi-byte pieces join. Control tokens come back as their text

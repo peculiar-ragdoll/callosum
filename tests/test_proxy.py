@@ -760,3 +760,212 @@ def test_a_chat_body_with_a_schema_typed_part_routes_as_in_v02(up, proxy):
                               {"Content-Type": "application/json"})
     assert status == 200 and headers["x-callo-slot"] == "1"
     assert up.last("/v1/chat/completions").json == {**body, "id_slot": 1}
+
+
+# ---- the socket edge: the listen queue, stalled clients, and what the disconnect watcher can see ----
+
+def test_a_burst_of_connections_queues_instead_of_being_reset(up):
+    """Every request is a new connect (HTTP/1.0, no keep-alive), so clients that fire together wait in the listen
+    queue. The stdlib's queue of 5 reset 2 of 8 simultaneous requests. Nothing accepts here until all 48 have
+    connected and sent, so every one of them has to fit in the queue."""
+    srv = make_server(ProxyConfig(upstream=up.url, router=SlotRouter(4, 1)), port=0)     # listening, not yet serving
+    socks, serving = [], False
+    try:
+        assert srv.request_queue_size == proxy_module.LISTEN_BACKLOG >= 64
+        for _ in range(48):
+            s = socket.create_connection(("127.0.0.1", port(srv)), timeout=5)
+            s.sendall(b"GET /callo/stats HTTP/1.0\r\n\r\n")
+            socks.append(s)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        serving = True
+        assert all(s.recv(64).startswith(b"HTTP/1.0 200") for s in socks)
+    finally:
+        for s in socks:
+            s.close()
+        if serving:                                 # shutdown() waits forever on a server that never served
+            srv.shutdown()
+        srv.server_close()
+
+
+@pytest.fixture
+def impatient(up):
+    """A proxy whose client timeouts are short enough to test: 0.3 s for a read, 0.5 s for a write. The handler
+    class is the server's own (`make_server` builds one per server), so no other test sees them."""
+    cfg = ProxyConfig(upstream=up.url, router=SlotRouter(4, 1), max_routed_body=4096)
+    srv = make_server(cfg, port=0)
+    srv.RequestHandlerClass.timeout, srv.RequestHandlerClass.write_timeout = 0.3, 0.5
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield srv, cfg
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_the_client_timeouts_default_to_30_s_to_read_and_120_s_to_write(proxy):
+    srv, _ = proxy
+    assert (srv.RequestHandlerClass.timeout, srv.RequestHandlerClass.write_timeout) == (30.0, 120.0)
+
+
+@pytest.mark.parametrize("sent", [b"", b"POST /v1/chat/completions HT", b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"])
+def test_a_client_that_never_finishes_its_request_head_is_dropped(impatient, sent):
+    """It used to hold a handler thread and a descriptor until it went away: 251 idle connections were enough to
+    make a server with the macOS default of 256 descriptors refuse everyone else."""
+    srv, cfg = impatient
+    s = socket.create_connection(("127.0.0.1", port(srv)), timeout=5)
+    s.sendall(sent)
+    t0 = time.monotonic()
+    assert s.recv(100) == b"" and time.monotonic() - t0 < 2.0     # closed, with nothing to answer
+    s.close()
+    assert call(srv, "GET", "/callo/stats")[0] == 200
+
+
+@pytest.mark.parametrize(("path", "declared"), [("/v1/chat/completions", 200), ("/v1/systemone", 200), ("/tokenize", 200),
+                                                 ("/v1/chat/completions", 9000)])
+def test_a_client_that_stalls_inside_its_body_gets_a_408_and_takes_no_slot(up, impatient, path, declared):
+    """Routed, native /v1/systemone and plain passthrough bodies, and one over the routed cap (4096 here), which is
+    streamed to the upstream as it arrives: there the stall happens inside the upstream request, and must still be
+    the client's 408, not an `upstream unreachable` 502."""
+    srv, cfg = impatient
+    out = raw(srv, b"POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (path.encode(), declared, b"x" * 50))
+    assert out.startswith(b"HTTP/1.0 408") and b"no request body byte for 0.3 s" in out
+    assert cfg.stats.counters["client_timeouts"] == 1 and cfg.stats.counters["upstream_errors"] == 0
+    assert _idle(cfg.router)
+    seen = [r for r in up.requests if r.path == path]
+    if declared <= cfg.max_routed_body:
+        assert not seen                             # read whole before anything is sent upstream
+    else:
+        assert all(len(r.body) < declared for r in seen)    # at most the cut-off upload, when callo hung up
+
+
+def test_waiting_for_the_upstream_is_never_a_client_timeout(up, impatient):
+    """The timeouts bound one read or write on the CLIENT socket. A generation that takes longer than both is one
+    quiet wait on the upstream socket, and is answered as before."""
+    srv, cfg = impatient
+    up.routes["/v1/chat/completions"] = lambda u, rec, h: (time.sleep(1.2), h._reply(200, {"slow": True}))
+    status, _, data = call(srv, "POST", "/v1/chat/completions", json.dumps(CHAT).encode())
+    assert status == 200 and json.loads(data) == {"slow": True}
+    assert cfg.stats.counters["client_timeouts"] == 0 and cfg.stats.counters["relay_aborted"] == 0
+
+
+def test_a_streaming_client_that_stops_reading_is_dropped_and_its_slot_freed(up, impatient):
+    """A paused agent stays connected, so the disconnect watcher sees nothing; the relay's write used to block for
+    as long as the client stayed, with the slot in flight."""
+    srv, cfg = impatient
+
+    def big_stream(u, rec, h):
+        h.send_response(200)
+        h.send_header("Content-Type", "text/event-stream")
+        h.send_header("Transfer-Encoding", "chunked")
+        h.end_headers()
+        chunk = b"data: " + b"x" * 65000 + b"\n\n"
+        try:
+            for _ in range(400):                    # 26 MB: far more than the socket buffers between them hold
+                h.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+            h.wfile.write(b"0\r\n\r\n")
+        except OSError:
+            u.aborted.append((h.path, time.monotonic()))
+            h.close_connection = True               # callo hung up: the fake must not read this socket again
+
+    up.routes["/v1/chat/completions"] = big_stream
+    body = json.dumps({**CHAT, "stream": True}).encode()
+    s = socket.create_connection(("127.0.0.1", port(srv)), timeout=10)
+    try:
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+        assert s.recv(1000)                         # the reply has started; from here the client reads nothing
+        assert _wait(lambda: cfg.stats.counters["client_timeouts"] == 1, timeout=5.0)
+        assert _wait(lambda: up.aborted, timeout=2.0) and _idle(cfg.router)
+        assert cfg.stats.counters["relay_aborted"] == 0     # counted once, by its cause
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize("trailer", [b"\r\n", b"GET /health HTTP/1.0\r\n\r\n"])
+def test_bytes_after_the_body_do_not_stop_the_watcher(up, proxy, trailer):
+    """A trailing CRLF (some clients send one) or a pipelined request used to end the watch for good, so the
+    disconnect behind it aborted nothing."""
+    srv, cfg = proxy
+    up.routes["/v1/chat/completions"] = lambda u, rec, h: None if h.wait_or_abort(5.0) else h._reply(200, {"late": True})
+    body = json.dumps(CHAT).encode()
+    s = socket.create_connection(("127.0.0.1", port(srv)), timeout=10)
+    s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+    assert _wait(lambda: any(r.path == "/v1/chat/completions" for r in up.requests))   # the body is read: watching
+    time.sleep(0.1)
+    s.sendall(trailer)
+    time.sleep(0.3)                                 # the watcher has seen the bytes
+    assert up.aborted == []                         # which are not a disconnect
+    t_close = time.monotonic()
+    s.close()
+    assert _wait(lambda: up.aborted, timeout=2.0) and up.aborted[0][1] - t_close < 1.0
+    assert _idle(cfg.router)
+
+
+def test_a_body_streamed_past_the_cap_is_watched_once_it_is_forwarded(up):
+    """A body over `max_routed_body` is read from the client inside the upstream request, so the watcher cannot run
+    during it; it used to never start at all."""
+    cfg = ProxyConfig(upstream=up.url, router=SlotRouter(4, 1), max_routed_body=1000)
+    srv = _serve(cfg)
+    try:
+        up.routes["/v1/chat/completions"] = lambda u, rec, h: None if h.wait_or_abort(5.0) else h._reply(200, {"late": True})
+        body = json.dumps({**CHAT, "messages": [{"role": "user", "content": "x" * 3000}]}).encode()
+        s = socket.create_connection(("127.0.0.1", port(srv)), timeout=10)
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+        assert _wait(lambda: any(r.path == "/v1/chat/completions" for r in up.requests))
+        time.sleep(0.2)
+        t_close = time.monotonic()
+        s.close()
+        assert _wait(lambda: up.aborted, timeout=2.0) and up.aborted[0][1] - t_close < 1.0
+        assert cfg.stats.counters["unrouted_large"] == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_the_watcher_sees_a_disconnect_on_a_descriptor_above_1023():
+    """select() cannot watch a descriptor numbered 1024 or above: the watcher's thread used to end on the ValueError,
+    silently, on any server with a few hundred connections open."""
+    fcntl, resource = pytest.importorskip("fcntl"), pytest.importorskip("resource")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY and hard < 2048:
+        pytest.skip(f"the descriptor limit ({hard}) leaves no room above 1023")
+    a, b = socket.socketpair()
+    resource.setrlimit(resource.RLIMIT_NOFILE, (2048 if soft < 2048 else soft, hard))
+    try:
+        high = socket.socket(fileno=fcntl.fcntl(a.fileno(), fcntl.F_DUPFD, 1100))
+        a.close()
+        assert high.fileno() >= 1100
+        left = threading.Event()
+        w = proxy_module.DisconnectWatcher(high, None, on_eof=left.set)
+        w.start()
+        time.sleep(0.25)
+        assert w.is_alive() and not left.is_set()
+        b.close()
+        assert left.wait(2.0) and w.tripped
+        w.stop()
+        high.close()
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def test_a_stopped_watcher_can_be_joined():
+    """Its stop event used to be named `_stop`, which is a private method of `threading.Thread` up to Python 3.12:
+    `join()` and `is_alive()` on a finished watcher raised TypeError there."""
+    a, b = socket.socketpair()
+    w = proxy_module.DisconnectWatcher(a, None)
+    w.start()
+    w.stop()
+    w.join(2.0)
+    assert not w.is_alive() and not w.tripped
+    a.close()
+    b.close()
+
+
+def test_a_watcher_that_cannot_watch_says_so_once(caplog, monkeypatch):
+    monkeypatch.setattr(proxy_module, "_watch_warned", False)
+    a, b = socket.socketpair()
+    a.close()                                       # nothing to register: the watch cannot start
+    with caplog.at_level("WARNING", logger="callo"):
+        for _ in range(2):
+            w = proxy_module.DisconnectWatcher(a, None)
+            w.start()
+            w.join(2.0)
+    b.close()
+    assert len([r for r in caplog.records if "cannot watch a client socket" in r.getMessage()]) == 1

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "callo"
-version = "0.3.1"
+version = "0.3.2"
 description = "Bridging quick decisions and deep work on the model you already serve: System One classification in front of llama-server"
 dynamic = ["readme"]  # README.md with its relative links made absolute for PyPI (see fancy-pypi-readme below)
 # The wheel and the sdist ship code only, all Apache-2.0. The built-in bias set (MIT MMLU and CC-BY-4.0 Banking77

@@ -138,15 +138,21 @@ the reserved slots.
 | a media request whose prompt, media tokens included, exceeds the upstream's context (`exceed_context_size_error`) | 413 `{"detail": "the request with its media exceeds the context size; lower --video-fps / --image-max-tokens or use a shorter clip (upstream: ...)"}` |
 | any other upstream 4xx on a media request; a template that did not render the media parts | 500 |
 | any other upstream 5xx on a media request; the upstream unreachable | 503 |
+| a text request whose prompt exceeds the upstream's context (`exceed_context_size_error`) | 413 `{"detail": "the request's prompt exceeds the context size; send less text or raise --ctx (upstream: ...)"}` |
+| any other upstream HTTP error on a text request | 503, with the upstream's own message in `detail` |
+| text that is not valid Unicode (a lone surrogate, such as half of an emoji), or a `state` or question nested too deeply to render (several hundred levels) | 422 |
 | a body over 64 MiB | 413 |
+| no byte of the request body for 30 s | 408 |
 | an unexpected error inside Callo | 500 `{"detail": "internal error: ..."}` |
 
-Requests without media keep the text-only mapping. **A 501 is a server configuration fault, not a transient one:**
+Requests without media keep the text-only mapping, with one exception: a prompt over the context is a 413. Up to
+0.3.1 it was a 503. It fails the same way on every retry, so it is a status clients drop, as it already was for
+media. **A 501 is a server configuration fault, not a transient one:**
 the upstream needs an `--mmproj` that takes that kind (for video, also ffmpeg and ffprobe on llama-server's `PATH`;
 see [Images, audio and video](media.md)). **501 means the upstream cannot serve that modality, so clients must not
 retry it: retrying cannot add the missing `--mmproj`.** It is still a 5xx, so a client that drops 4xx and retries
 every 5xx (Kev's `RemotePredictor`) retries it like a 503 unless it exempts 501; the 422s and the 413 for an oversized
-media prompt are the request's own fault and are not retried.
+prompt are the request's own fault and are not retried.
 
 Think budgets and deadlines add their own statuses: see [Think budgets](think-budgets.md#statuses).
 

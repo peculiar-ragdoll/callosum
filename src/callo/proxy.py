@@ -6,11 +6,13 @@
 - Responses are HTTP/1.0 (the stdlib default): no keep-alive, streamed bodies delimited by connection close.
   Requests to the upstream use `http.client` (HTTP/1.1), which de-chunks, so `Transfer-Encoding` is never
   forwarded. Everything else the upstream sends, SSE comment pings included, is relayed verbatim as it arrives.
-- A `DisconnectWatcher` `select()`s the client socket while a request is pending upstream; EOF shuts the
+- A `DisconnectWatcher` polls the client socket while a request is pending upstream; EOF shuts the
   upstream socket down, which trips llama-server's own abort. Requests carrying `X-Conversation-Id` are
   resumable streams on master and are deliberately not cancelled.
 - Request bodies are read fully; chunked request bodies get 411; bodies over `max_routed_body` (64 MiB) are
   streamed through unrouted. `Expect: 100-continue` is answered at once (curl sends it for bodies > 1 KiB).
+- A client that stalls is dropped: `CLIENT_READ_TIMEOUT` bounds each wait for its request line, headers and body,
+  `CLIENT_WRITE_TIMEOUT` each write of the reply. Neither bounds the wait for the upstream's answer.
 """
 from __future__ import annotations
 
@@ -58,6 +60,7 @@ from .errors import (
     MediaRejected,
     MediaTooLarge,
     NoMedia,
+    PromptTooLarge,
     ReadoutError,
     ThinkTimeout,
     ThinkTooLarge,
@@ -82,6 +85,12 @@ from .transcribe import TRANSCRIPTION_PATHS, Transcription
 HOP_BY_HOP = frozenset({"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
                         "transfer-encoding", "upgrade"})
 DEFAULT_MAX_ROUTED_BODY = 64 * 1024 * 1024
+# A client holds a handler thread, a descriptor and (once routed) a slot, so one that stalls is dropped. Both bound
+# one blocking call on the client socket, never the request: the wait for the upstream's reply touches only the
+# upstream socket, so a generation of any length is unaffected.
+CLIENT_READ_TIMEOUT = 30.0      # s without a byte while callo reads the request line, the headers or the body
+CLIENT_WRITE_TIMEOUT = 120.0    # s one write of the reply may block on a client that has stopped reading
+LISTEN_BACKLOG = 128            # the stdlib's 5 resets connections in any burst: every request is a new connect
 TIMINGS_MAX_BYTES = 4096   # X-Callo-Timings cap: under aiohttp's 8 KiB header line, room for the rest
 # (request body, request headers) -> (status, body, reply headers); the reply headers always carry X-Callo-Slot.
 # With ProxyConfig.systemone_cancel the handler also passes cancel= (a threading.Event) and watch= (a callable that
@@ -588,6 +597,12 @@ class RequestLog:
             self._f.close()
 
 
+class ClientStalled(Exception):
+    """The client sent nothing for `CLIENT_READ_TIMEOUT` while callo was reading its request body. Deliberately not
+    an OSError: a body streamed to the upstream is read inside `conn.request`, where an OSError means the upstream
+    failed."""
+
+
 class _LimitedReader:
     """`rfile` capped at Content-Length, so http.client can stream a huge body without reading past it."""
 
@@ -599,9 +614,27 @@ class _LimitedReader:
             return b""
         if size is None or size < 0 or size > self.left:
             size = self.left
-        data = self.raw.read(size)
+        try:
+            data = self.raw.read(size)
+        except TimeoutError as e:
+            raise ClientStalled("the request body") from e
         self.left -= len(data)
         return data
+
+
+def _readable(sock: socket.socket) -> Callable[[float], bool]:
+    """`wait(seconds)`: is `sock` readable (data, EOF or an error)? `select.poll` where the platform has it:
+    `select.select` cannot watch a descriptor numbered 1024 or above (it raises ValueError), which a server with a
+    few hundred open connections reaches. Raises ValueError for a socket that is already closed."""
+    if hasattr(select, "poll"):
+        p = select.poll()
+        p.register(sock, select.POLLIN)
+        return lambda seconds: bool(p.poll(1000.0 * seconds))
+    return lambda seconds: bool(select.select([sock], [], [], seconds)[0])
+
+
+_DONTWAIT = getattr(socket, "MSG_DONTWAIT", 0)
+_watch_warned = False
 
 
 class DisconnectWatcher(threading.Thread):
@@ -610,29 +643,51 @@ class DisconnectWatcher(threading.Thread):
     Only `shutdown()`, never `conn.close()`: the handler thread may be inside `resp.read1()` on that connection,
     and closing it from here races the reader. The shutdown wakes the reader with EOF; the handler's `finally`
     closes `conn`. Think budgets: `on_eof` generalises it: a callback run on EOF (the deliberate
-    request's `cancel.set`), with `conn` None when there is no single upstream socket to shut."""
+    request's `cancel.set`), with `conn` None when there is no single upstream socket to shut.
+
+    Start it only once the request body has been read. Bytes the client sends after that (a trailing CRLF, a pipelined
+    request that HTTP/1.0 never answers) are not a disconnect: the watcher reads and drops them, so it can still see
+    the EOF behind them."""
 
     def __init__(self, client: socket.socket, conn: http.client.HTTPConnection | None, *,
                  on_eof: Callable[[], None] | None = None):
         super().__init__(daemon=True)
         self.client, self.conn, self.on_eof = client, conn, on_eof
         self.tripped = False
-        self._stop = threading.Event()
+        self._halt = threading.Event()      # not `_stop`: Thread has a private method of that name up to Python 3.12
+
+    def _cannot_watch(self, e: BaseException) -> None:
+        """A watcher that cannot watch says so, once per process: the request it leaves unwatched keeps its slot
+        until the upstream finishes."""
+        global _watch_warned
+        if not self._halt.is_set() and not _watch_warned:
+            _watch_warned = True
+            log.warning("cannot watch a client socket for a disconnect (%r): a client that leaves will not cancel "
+                        "its request (logged once)", e)
 
     def run(self) -> None:
-        while not self._stop.is_set():
+        try:
+            wait = _readable(self.client)
+        except (OSError, ValueError) as e:
+            self._cannot_watch(e)
+            return
+        while not self._halt.is_set():
             try:
-                r, _, _ = select.select([self.client], [], [], 0.1)
-            except (OSError, ValueError):
+                if not wait(0.1):
+                    continue
+            except (OSError, ValueError) as e:
+                self._cannot_watch(e)
                 return
-            if not r:
-                continue
+            if self._halt.is_set():
+                return              # the handler is done: the socket is no longer this request's
             try:
-                data = self.client.recv(1, socket.MSG_PEEK)
+                data = self.client.recv(65536, _DONTWAIT)
+            except (BlockingIOError, InterruptedError, TimeoutError):
+                continue            # readable a moment ago, nothing now
             except OSError:
-                data = b""
+                data = b""          # a reset is a disconnect too
             if data:
-                return  # bytes queued by the client are not a disconnect; stop polling and leave the request alone
+                continue            # bytes queued by the client are not a disconnect: drop them and keep watching
             self.tripped = True
             sock = self.conn.sock if self.conn is not None else None
             if sock is not None:
@@ -645,7 +700,7 @@ class DisconnectWatcher(threading.Thread):
             return
 
     def stop(self) -> None:
-        self._stop.set()
+        self._halt.set()
 
 
 def _is_loopback(address: str) -> bool:
@@ -673,6 +728,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
     server_version = "callo"
     sys_version = ""
     cfg: ProxyConfig            # per server class attribute; None while `serve` is still starting up
+    timeout = CLIENT_READ_TIMEOUT           # StreamRequestHandler.setup() puts it on the client socket
+    write_timeout = CLIENT_WRITE_TIMEOUT    # replaces it once the request has been read (`_request_read`)
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002 -- http.server's naming
         pass
@@ -711,6 +768,21 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self._passthrough()
         except (BrokenPipeError, ConnectionResetError):
             pass  # the client left; there is nobody to tell
+        except ClientStalled:
+            # No byte of the body for CLIENT_READ_TIMEOUT. Nothing was routed (a body is read before a slot is taken;
+            # a streamed one was never finished upstream), so this costs only the reply below.
+            cfg.stats.bump("client_timeouts")
+            self.close_connection = True
+            try:
+                self.connection.settimeout(1.0)     # the 408 is a courtesy: never wait on this client again
+                self._send_json(408, {"error": {"message": f"no request body byte for {self.timeout:g} s",
+                                                "type": "callo"}})
+            except OSError:
+                pass
+        except TimeoutError:
+            # A write of the reply blocked for CLIENT_WRITE_TIMEOUT: the client is connected but has stopped reading.
+            cfg.stats.bump("client_timeouts")
+            self.close_connection = True
 
     do_GET = do_POST = do_PUT = do_DELETE = do_OPTIONS = do_HEAD = do_PATCH = _dispatch
 
@@ -730,6 +802,23 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self._send_raw(503, LOADING_BODY, LOADING_CTYPE)
 
     # ---- request body -------------------------------------------------------------------------------
+
+    def _read_body(self, n: int) -> bytes:
+        """The `n`-byte request body. A client that stops sending is a `ClientStalled`, which `_dispatch` answers."""
+        try:
+            body = self.rfile.read(n)
+        except TimeoutError as e:
+            raise ClientStalled("the request body") from e
+        self._request_read()
+        return body
+
+    def _request_read(self) -> None:
+        """The request is read: from here the client socket is only written to (and watched), so its timeout
+        becomes the write timeout."""
+        try:
+            self.connection.settimeout(self.write_timeout)
+        except OSError:
+            pass
 
     def _body_length(self) -> int | None:
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
@@ -789,7 +878,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             cfg.stats.bump("unrouted_large")
             self._passthrough(stream_len=n)
             return
-        body = self.rfile.read(n)
+        body = self._read_body(n)
         obj = None
         if not self.headers.get("Content-Encoding"):
             try:
@@ -841,7 +930,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if n > cfg.max_routed_body:
             self._asr_unrouted("large", stream_len=n)
             return
-        body = self.rfile.read(n)
+        body = self._read_body(n)
         if self.headers.get("Content-Encoding"):
             self._asr_unrouted("encoded", body=body)
             return
@@ -1000,7 +1089,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._log_request(request_log, rec, 413)
             return
         self._expect_continue()
-        raw = self.rfile.read(n)
+        raw = self._read_body(n)
         if rec is not None:
             rec["body_sha256"] = hashlib.sha256(raw).hexdigest()
         try:
@@ -1086,7 +1175,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             cfg.stats.bump("native_unscanned")
             self._passthrough(stream_len=n)
             return
-        body = self.rfile.read(n)
+        body = self._read_body(n)
         if self.headers.get("Content-Encoding"):
             cfg.stats.bump("native_unscanned")
             self._passthrough(body=body)
@@ -1133,7 +1222,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if n > cfg.max_routed_body:
                 stream_len = n
             else:
-                body = self.rfile.read(n)
+                body = self._read_body(n)
         headers = {k: v for k, v in self.headers.items()
                    if k.lower() not in HOP_BY_HOP and k.lower() not in ("host", "content-length", "expect")}
         send_body: Any
@@ -1149,12 +1238,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if conn is None:
             return
         watcher = None
-        if stream_len is None and not self.headers.get("X-Conversation-Id"):
+        watch = not self.headers.get("X-Conversation-Id")
+        if watch and stream_len is None:
             watcher = DisconnectWatcher(self.connection, conn)
             watcher.start()
         try:
             try:
                 conn.request(self.command, self.path, body=send_body, headers=headers)
+                if stream_len is not None:
+                    # A streamed body is read from the client inside conn.request, so the watcher (which reads the
+                    # client socket) can only start now, and the write timeout only now replaces the read timeout.
+                    self._request_read()
+                    if watch:
+                        watcher = DisconnectWatcher(self.connection, conn)
+                        watcher.start()
                 resp = conn.getresponse()
             except (OSError, http.client.HTTPException) as e:
                 if watcher is not None and watcher.tripped:
@@ -1175,6 +1272,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     if not chunk:
                         break
                     self.wfile.write(chunk)   # wfile is unbuffered: each upstream chunk reaches the client at once
+            except TimeoutError:
+                # The client is connected but stopped reading for CLIENT_WRITE_TIMEOUT (resp.read1 has no timeout, so
+                # this is the write). Closing conn below frees the slot, as for a client that left.
+                cfg.stats.bump("client_timeouts")
             except (OSError, http.client.HTTPException):
                 # The client left (a failed write, or the watcher shut the upstream socket down mid-chunk) or the
                 # upstream died mid-body. Either way closing conn below frees the slot (llama-server aborts on close).
@@ -1229,14 +1330,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self._send_raw(code, json.dumps(obj).encode(), "application/json", extra)
 
 
+class CalloServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = LISTEN_BACKLOG     # read by server_activate(), so it must be set on the class
+
+
 def make_server(cfg: ProxyConfig | None, *, host: str = "127.0.0.1", port: int = 8180) -> ThreadingHTTPServer:
     """A bound, listening server (a busy port raises OSError here). With `cfg` None it answers every request with
     llama-server's loading 503 until `set_config` installs the real config, so `serve` can claim its port and
     start serving before a model load that can take minutes."""
     handler = type("CalloHandler", (ProxyHandler,), {"cfg": cfg})
-    srv = ThreadingHTTPServer((host, port), handler)
-    srv.daemon_threads = True
-    return srv
+    return CalloServer((host, port), handler)
 
 
 def set_config(srv: ThreadingHTTPServer, cfg: ProxyConfig) -> None:
@@ -1247,13 +1351,13 @@ def set_config(srv: ThreadingHTTPServer, cfg: ProxyConfig) -> None:
 # ---- POST /v1/systemone ----------------------------------------------------------------------
 
 _STATUS: tuple[tuple[type[CalloError], int], ...] = ((MediaRejected, 422), (NoMedia, 501), (MediaTooLarge, 413),
-                                                      (ThinkTooLarge, 413), (ThinkTimeout, 504),
+                                                      (PromptTooLarge, 413), (ThinkTooLarge, 413), (ThinkTimeout, 504),
                                                       (UpstreamUnavailable, 503), (TooManyOptions, 422))
 
 
 def _status(e: CalloError) -> int:
-    """422 for media the upstream could not use, 501 for a media kind it lacks, 413 for a media
-    request that exceeds the context, 503 for an upstream that is down or failing; 413 for a
+    """422 for media the upstream could not use, 501 for a media kind it lacks, 413 for a request (media or
+    text) whose prompt exceeds the context, 503 for an upstream that is down or failing; 413 for a
     budget that does not fit the slot context, 504 for a generation that timed out; 422 for a question
     with more options than the model's two-letter labels cover (`TooManyOptions`); every other deliberate error (a
     readout that could not be made, an upstream 4xx) is a 500. A client that left (`Cancelled`) is not a status: only
@@ -1641,6 +1745,8 @@ class SystemOneService:
         except CalloError as e:
             if isinstance(e, ThinkTimeout):
                 count("timeouts")
+                if deliberate:                      # as after a cancel: callo closed the socket, the task runs on, and
+                    self.router.mark_draining(slot)  # the 504 is retried at once, onto this slot unless it is draining
             elif isinstance(e, ThinkTooLarge):
                 count("too_large")
             return _status(e), {"detail": str(e)}, extra

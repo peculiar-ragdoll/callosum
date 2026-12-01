@@ -57,6 +57,7 @@ from .errors import (
     NoAudio,
     NoVideo,
     NoVision,
+    PromptTooLarge,
     ReadoutError,
     ThinkTooLarge,
     TooManyOptions,
@@ -144,7 +145,7 @@ log = logging.getLogger("callo")
 # upstream dies mid-body); `json.JSONDecodeError` (a ValueError) covers a truncated/invalid upstream response body —
 # on the engine path json.loads only ever parses the upstream, so it cannot be a client fault. HTTPError is a
 # URLError but is caught ahead of _BACKEND_DOWN in answer_parsed, so it is classified first: `classify_media_error`
-# for a media request, else 503.
+# for a media request, else `classify_text_error` (413 for a prompt over the context, otherwise 503).
 _BACKEND_DOWN = (urllib.error.URLError, ConnectionError, TimeoutError, socket.timeout,
                  http.client.HTTPException, json.JSONDecodeError)
 _BAD_DATA_URL = ("Invalid uri-encoded base64 value", "uri must be base64 encoded")   # std::invalid_argument -> 400
@@ -156,6 +157,7 @@ _MEDIA_NOUN = {"image": "an image", "audio": "an audio clip", "video": "a video"
 # "exceed_context_size_error" (server-common.cpp:68-70; the two messages at server-context.cpp:3343-3357 @ 1537a0a).
 _CONTEXT_TYPE = "exceed_context_size_error"
 _CONTEXT_TEXT = ("exceeds the available context size", "is larger than the max context size")
+PROMPT_TOO_LARGE_DETAIL = "the request's prompt exceeds the context size; send less text or raise --ctx"
 TOO_LARGE_DETAIL = ("the request with its media exceeds the context size; lower --video-fps / --image-max-tokens or use "
                     "a shorter clip")
 
@@ -217,6 +219,20 @@ def classify_media_error(e: urllib.error.HTTPError, *, kind: str = "mixed") -> C
     if 400 <= e.code < 500:
         return UpstreamRejected(f"upstream HTTP {e.code}: {msg}")
     return UpstreamUnavailable(f"upstream HTTP {e.code}: {msg}")
+
+
+def classify_text_error(e: urllib.error.HTTPError) -> CalloError:
+    """For an upstream HTTP error on a TEXT request (no media). Reads the error body, so call it once per error.
+
+    - the context exceeded (`exceed_context_size_error`, a 400): 413 (`PromptTooLarge`). It fails the same way on
+      every retry, so it must not be the 503 a client retries; the media path's `MediaTooLarge` is the same rule.
+    - anything else: 503 (`UpstreamUnavailable`), the text path's mapping since v0.1, with the upstream's own message
+      added when it sent one."""
+    msg, etype = _upstream_error(e)
+    if etype == _CONTEXT_TYPE or any(s in msg for s in _CONTEXT_TEXT):
+        return PromptTooLarge(f"{PROMPT_TOO_LARGE_DETAIL} (upstream: {msg})")
+    said = f" ({msg})" if msg and msg != str(e.reason) else ""
+    return UpstreamUnavailable(f"llama-server unavailable: {e}{said}")
 
 
 def classify_image_error(e: urllib.error.HTTPError) -> CalloError:
@@ -804,7 +820,7 @@ class Engine:
             except urllib.error.HTTPError as e:     # before _BACKEND_DOWN: HTTPError is a URLError
                 if req.media:                       # every request that carries media, any kind
                     raise classify_media_error(e, kind=req.kind) from e
-                raise UpstreamUnavailable(f"llama-server unavailable: {e}") from e
+                raise classify_text_error(e) from e
             except _BACKEND_DOWN as e:
                 raise UpstreamUnavailable(f"llama-server unavailable: {e}") from e
             except TemplateError as e:
@@ -1071,8 +1087,11 @@ class Engine:
     def _first_pass_recorded(self, dist_fn: Callable[[tuple[int, ...]], TokenLogprobs], id_slot: int | None,
                              n_tokens: int) -> Callable[[tuple[int, ...]], TokenLogprobs]:
         """`dist_fn` with its FIRST pass, a prefill of `n_tokens`, recorded in the estimators' dispatch
-        record while it runs, so a chunk on another reserved slot counts it in S_known. Unchanged without estimators:
-        the upstream calls are the same either way."""
+        record while it runs, so a chunk on another reserved slot counts it in S_known; what the pass then reports
+        about its prompt phase (`TopLogprobs.prefill`) feeds the prefill rate. That is how a server whose every
+        deadline question falls back to budget 0 still measures its prefill: a fallback runs no chunk 0, and without
+        this an over-estimated rate could never be corrected. Unchanged without estimators: the upstream calls are
+        the same either way."""
         est = self.estimators
         if est is None or id_slot is None:
             return dist_fn
@@ -1084,9 +1103,13 @@ class Engine:
             first[0] = False
             token = est.dispatch_start(id_slot, n_tokens * est.prefill_rate())
             try:
-                return dist_fn(cur)
+                out = dist_fn(cur)
             finally:
                 est.dispatch_end(token)
+            prefill = getattr(out, "prefill", None)     # a custom scorer's plain mapping reports none
+            if prefill is not None:
+                est.add_prefill(*prefill)
+            return out
         return recorded
 
     # ---- think budgets: the deliberate readout ---------------------------------------

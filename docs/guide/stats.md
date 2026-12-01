@@ -14,6 +14,8 @@ curl -s localhost:8180/callo/stats
 - `uptime_s`, `routes`, `instance` (a random id per `callo serve` start).
 - `counters`: routing events such as `unrouted_body`, `unrouted_large`, `id_slot_rerouted` and `unrouted_refused` (a
   body too deeply nested to forward without its reserved `id_slot`, refused with 400), plus `upstream_errors`,
+  `relay_aborted`, `client_timeouts` (a client dropped for stalling: it sent no byte of its request body for 30 s, or
+  stopped reading its reply for 120 s; see [Limitations](limitations.md#stalled-clients-are-dropped)),
   `native_media_refused`, `native_unscanned`, `native_think_refused`, `think_probe_refused` and the `transcription_*`
   counters ([Transcription](transcription.md#what-is-translated)).
 - `router`: the slot router's own counters (including `s1_fallback`, `hint_evicted`, `idle_hint`), `lanes`,

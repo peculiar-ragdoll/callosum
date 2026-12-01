@@ -65,13 +65,15 @@ class TopLogprobs(dict):
     `llama_vocab_is_eog`, which knows `<|im_end|>` and friends that no GGUF field lists), or None. The pick is the raw
     argmax only because the scorer pins a neutral sampler chain on every readout pass; the walk still honours it only
     when it IS the token it would append. `reasks`: how many times the pass was asked again because llama-server
-    withheld its probabilities (scorer.py `HELD_BACK_BANS`). A plain mapping or vector says neither."""
-    __slots__ = ("eog_id", "reasks")
+    withheld its probabilities (scorer.py `HELD_BACK_BANS`). `prefill`: (the tokens the pass evaluated, the
+    server-side ms that took) when the upstream reported both, which the deadline estimators learn the prefill rate
+    from; it never enters a readout. A plain mapping or vector says none of these."""
+    __slots__ = ("eog_id", "reasks", "prefill")
 
     def __init__(self, items: Mapping[int, float] | Iterable[tuple[int, float]] = (), *, eog_id: int | None = None,
-                 reasks: int = 0):
+                 reasks: int = 0, prefill: tuple[int, float] | None = None):
         super().__init__(items)
-        self.eog_id, self.reasks = eog_id, reasks
+        self.eog_id, self.reasks, self.prefill = eog_id, reasks, prefill
 
 
 def eog_token(token_logprobs: TokenLogprobs) -> int | None:

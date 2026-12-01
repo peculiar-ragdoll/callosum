@@ -55,14 +55,38 @@ def test_c0_is_the_budget0_window_p95_else_the_profiles_else_300():
     assert e.c0() == 800.0
 
 
-def test_the_step_seed_is_the_recent_window_else_the_profile_else_30():
+def test_the_step_seed_is_the_recent_window_else_the_slower_of_the_last_steps_and_the_profile_else_30():
     clock = Clock()
     e = Estimators(latency=LATENCY, clock=clock)
     assert e.step_seed() == 10.7 and Estimators().step_seed() == DEFAULT_STEP_MS
     e.add_chunk(0, chunk(10, wall=200.0, predicted_ms=108.0))   # 12 ms per token (9 decode steps), finished now
     assert e.step_seed() == 12.0
-    clock.t += 2.5                                              # older than 2 s: the profile again
-    assert e.step_seed() == 10.7
+    clock.t += 2.5                                              # older than 2 s, but still what the server last saw:
+    assert e.step_seed() == 12.0                                # slower than the profile's 10.7, so it stands
+
+
+def test_an_idle_server_keeps_the_decode_speed_it_learned():
+    """Requests more than 2 s apart used to size every chunk 0 from the profile's single-stream p50 (30 ms without a
+    profile), whatever the window had measured: on a box decoding at 120 ms per token each request overran a 1500 ms
+    deadline by a second. The last 8 steps now stand in for the recent ones, unless the profile is slower."""
+    clock = Clock()
+    bare = Estimators(clock=clock)                              # no profile: the default 30 ms would be the seed
+    bare.add_chunk(0, chunk(10, wall=1300.0, predicted_ms=1080.0))          # 120 ms per token
+    clock.t += 60.0
+    assert bare.step_seed() == 120.0
+    fast = Estimators(latency=LATENCY, clock=clock)
+    fast.add_chunk(0, chunk(10, wall=100.0, predicted_ms=45.0))             # 5 ms per token, finished now
+    assert fast.step_seed() == 5.0
+    clock.t += 2.5                                              # stale and faster than the profile: the profile's 10.7,
+    assert fast.step_seed() == 10.7                             # because a chunk 0 sized too large misses the deadline
+    e = Estimators(clock=clock)
+    for _ in range(20):
+        e.add_chunk(1, chunk(10, wall=500.0, predicted_ms=500.0))           # 50 ms per token, long ago
+    clock.t += 30.0
+    for _ in range(8):
+        e.add_chunk(1, chunk(10, wall=800.0, predicted_ms=800.0))           # 80 ms per token since
+    clock.t += 30.0
+    assert e.step_seed() == 80.0                                # the last 8 steps, not the whole window's median (50)
 
 
 def test_a_questions_step_counts_a_continuations_prompt_phase_and_is_capped_at_3x_the_window_median():
@@ -102,6 +126,25 @@ def test_the_uncached_tokens_are_the_whole_prompt_until_the_cache_behaves_like_p
     for _ in range(2):
         e.add_chunk0_prompt(0, prompt, 100)                      # a hybrid-like rollback: 8 of 10 < 90 %
     assert e.uncached(0, prompt) == 100
+
+
+def test_a_budget0_readouts_first_pass_teaches_the_prefill_rate():
+    """A question that is too short to think runs no chunk 0, so a server whose prefill estimate was too high fell back
+    to budget 0 forever: nothing it served could correct the estimate. The budget-0 readout it does serve prefills the
+    same prompt, so its first pass feeds the same window."""
+    e = Estimators(latency=LATENCY)
+    for _ in range(7):
+        e.add_prefill(1200, 60.0)                               # 0.05 ms per token
+    assert e.prefill_rate() == 1.6                              # 7 samples: still the seed
+    e.add_prefill(32, 400.0)                                    # 32 tokens or fewer: a cached pass, no rate in it
+    e.add_prefill(1200, 0.0)
+    e.add_prefill(None, 60.0)
+    e.add_prefill(1200, None)
+    assert e.prefill_rate() == 1.6 and e.stats()["prefill_ms_per_token"]["p50"] == pytest.approx(0.05)
+    e.add_prefill(1200, 60.0)
+    assert e.prefill_rate() == pytest.approx(0.05)
+    est = e.estimate(i=0, slot=0, question_steps=[], uncached=1200)
+    assert est.prefill_ms == pytest.approx(60.0) and feasible(1500.0, est)      # at the seed: 1920 ms, never feasible
 
 
 def test_the_overhead_is_an_ewma_after_8_chunks():

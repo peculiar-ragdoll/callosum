@@ -24,6 +24,27 @@ from callo.systemone import (
     parse_request,
 )
 
+
+def test_text_that_cannot_be_encoded_or_rendered_is_an_invalid_request():
+    """Valid JSON either way, so the proxy's JSON check passes it: a lone surrogate (half of an emoji) has no UTF-8
+    encoding for the digest, and nesting hundreds of levels deep exhausts the recursive renderer. Neither may leave
+    `parse_request` as anything but `InvalidRequest`: the service maps every other exception to a retryable 500."""
+    q = {"q": {"type": "choice", "criteria": {"a": "x", "b": "y"}}}
+    for where in ({"state": "\ud800", "questions": q}, {"state": {"k\udfff": 1}, "questions": q},
+                  {"state": "s", "context": "\ud83d", "questions": q},
+                  {"state": "s", "questions": {"q": {"type": "choice", "instructions": "\ud800", "criteria": q["q"]["criteria"]}}}):
+        with pytest.raises(InvalidRequest, match="lone surrogate"):
+            parse_request(where)
+    deep_list, deep_dict = [], 1
+    for _ in range(2000):            # built by hand: json.loads itself overflows at this depth on Python 3.10
+        deep_list, deep_dict = [deep_list], {"a": deep_dict}
+    for deep in (deep_list, deep_dict):
+        with pytest.raises(InvalidRequest, match="nested too deeply"):
+            parse_request({"state": deep, "questions": q})
+    assert parse_request({"state": json.loads("[" * 50 + '"deep"' + "]" * 50), "questions": q}).state.endswith("deep")
+    assert parse_request({"state": "whole emoji \U0001f600", "questions": q}).state == "whole emoji \U0001f600"
+
+
 MMLU = {"state": {"subject": "security studies", "question": "Which did not emerge?"},
         "questions": {"answer": {"type": "choice", "instructions": "Which option correctly answers the question?",
                                  "criteria": {"a": "Private to government.", "b": "Increase.", "c": "Decrease.", "d": "Growth."}}}}

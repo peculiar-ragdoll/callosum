@@ -101,7 +101,8 @@ inherits the server default is served at budget 0 and counted as `think.skipped_
 - 413: the prompt plus the budget (plus 16 tokens of headroom) does not fit the slot context (`n_ctx`), or
   llama-server refused or truncated the trace for its context: lower the budget or raise `--ctx`.
 - 504: the generation exceeded its timeout, `--s1-timeout` + 0.1 s per budget token (a 5xx, so Kev retries it; the
-  status names the cause).
+  status names the cause). The slot is marked draining, as after a cancel: llama-server runs the abandoned task on
+  for a moment, and the retry should not queue behind it.
 - 503: upstream down (unreachable within 10 s) or failing mid-generation, or the slot's S1 section stayed busy for
   `--s1-timeout`.
 - 500: another upstream 4xx on the generation, a trace llama-server stopped short of the budget for a reason other
@@ -252,6 +253,24 @@ and `-b 256 -ub 256` halves it at some prefill throughput.
 The question answers at budget 0, flagged `deadline_fallback: "budget0"` and counted as the `budget0` close. A request
 with several deliberate questions splits what is left evenly, question by question, with no minimum: a late question
 can fall back while the first one thought.
+
+Whether thinking fits is judged on estimates, and the first ones are guesses: the profile's prefill rate, else 2 ms
+per token. A guess that is too high sends early questions to budget 0. The budget-0 readouts measure the real
+prefill rate, and after 8 of them (on prompts that evaluated more than 32 tokens) the measured rate replaces the
+guess. Up to 0.3.1 only a thinking question could measure it, so such a server fell back forever.
+
+A request that arrives after a quiet spell (no chunk finished in the last 2 s) sizes its first chunk from the decode
+speed the server last measured, or the profile's if that is slower. Up to 0.3.1 it used the profile's single-stream
+speed, which overran the deadline wherever live decoding was slower (agents sharing the GPU, no profile).
+
+After the first chunk, each chunk plans half the time left, and the trace takes the deadline cut when the next chunk
+would be too short to be worth its overhead (about 5 ms per chunk). Too short is under 4 tokens, or fewer on a slow
+decoder: a chunk whose decode time is at least 8 times the overhead is always sent. At a 5 ms overhead the shortest
+chunk is 4 tokens above 75 tokens/s, 3 down to 50, 2 down to 25 and 1 below that. Up to 0.3.1 it was 4 tokens at
+every speed, so a slow decoder stopped early: at 8 tokens/s under a 1.5 s deadline it used under half of its time. A
+profile's deadline points come from the same planner, so recalibrate `--deadlines` for a model that decodes below 75
+tokens/s. Until then `callo compare --deadline` shows a stored deadline point as it was calibrated (the earlier cut)
+and simulates every other setting with the new rule.
 
 ### The serve default reaches every client
 

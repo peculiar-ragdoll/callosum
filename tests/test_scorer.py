@@ -86,6 +86,18 @@ def test_next_logprobs_parses_top_logprobs_into_id_to_logprob():
     assert all(v <= 0 for v in out.values())
 
 
+def test_a_pass_carries_what_the_upstream_reported_about_its_prefill():
+    """`TopLogprobs.prefill` is (timings.prompt_n, timings.prompt_ms), for the deadline estimators; absent or
+    malformed timings are None, and the mapping itself is unchanged either way."""
+    timed = {**COMPLETION_RESP, "timings": {"prompt_n": 1200, "prompt_ms": 60.5, "cache_n": 4}}
+    out = _scorer(http_post=FakePost(completion=timed)).next_logprobs([1, 2, 3], top_k=3)
+    assert out.prefill == (1200, 60.5) and out == _scorer(http_post=FakePost(completion=COMPLETION_RESP)).next_logprobs(
+        [1, 2, 3], top_k=3)
+    for timings in (None, {}, {"prompt_n": 1200}, {"prompt_n": True, "prompt_ms": 60.5}, {"prompt_n": 12, "prompt_ms": "x"}):
+        reply = {**COMPLETION_RESP, **({"timings": timings} if timings is not None else {})}
+        assert _scorer(http_post=FakePost(completion=reply)).next_logprobs([1, 2, 3], top_k=3).prefill is None
+
+
 def test_next_logprobs_request_never_enables_post_sampling_probs():
     post = FakePost(completion=COMPLETION_RESP)
     sc = _scorer(http_post=post)

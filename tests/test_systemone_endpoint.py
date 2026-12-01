@@ -439,6 +439,42 @@ def test_upstream_errors_on_an_image_request_map_per_the_contract(vup, code, mes
         srv.server_close()
 
 
+@pytest.mark.parametrize(("code", "message", "want", "detail"), [
+    (400, "request (70000 tokens) exceeds the available context size (65536 tokens), try increasing it", 413,
+     "the request's prompt exceeds the context size; send less text or raise --ctx (upstream: request (70000 tokens)"),
+    (400, "Failed to tokenize prompt", 503, "llama-server unavailable: HTTP Error 400"),    # v0.1's mapping, kept
+    (503, "Loading model", 503, "(Loading model)"),                                         # with the upstream's words
+])
+def test_upstream_errors_on_a_text_request_only_a_prompt_over_the_context_is_the_requests_fault(vup, code, message,
+                                                                                                want, detail):
+    """A prompt that does not fit fails identically on every retry: 413, which a client drops, where it used to be
+    the 503 a client retries. Every other upstream error on the text path is still a 503."""
+    vup.completion_error = (code, message)
+    srv, _, _ = _live(vup)
+    try:
+        for body in (BODY, {**BODY, "context": "orders: eat dots"}):         # the plain pass and the cached one
+            status, headers, out = _post(srv, body)
+            assert status == want and detail in out["detail"] and headers["X-Callo-Slot"] == "0"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.parametrize(("body", "detail"), [
+    ({**BODY, "state": "cut mid-emoji: \ud83d"}, "not valid Unicode: a lone surrogate"),
+    ({"state": "s", "questions": {"q\udc00": BODY["questions"]["q"]}}, "not valid Unicode: a lone surrogate"),
+    ({**BODY, "state": json.loads("[" * 600 + "]" * 600)}, "nested too deeply to render"),
+    ({**BODY, "state": json.loads('{"a":' * 600 + "1" + "}" * 600)}, "nested too deeply to render"),
+])
+def test_valid_json_callo_cannot_render_is_a_422_not_a_500(capsys, body, detail):
+    """A lone surrogate is what JSON.stringify emits for a JavaScript string cut inside an emoji; it has no UTF-8
+    encoding, so the request digest raised. Deep nesting exhausted the recursive renderer. Both were a 500
+    `internal error`, which a client retries forever, the second with a traceback thousands of lines long."""
+    code, out, extra = _svc(FakeEngine()).respond(body)
+    assert code == 422 and detail in out["detail"] and extra["X-Callo-Slot"] == "-"
+    assert capsys.readouterr().err == ""            # a refused request is not a server fault: nothing is logged
+
+
 def test_a_501_or_a_marker_422_never_takes_a_slot_or_binds_a_lane(vup):
     up = FakeUpstream().start()
     srv, router, _ = _live(up, vision=False, s1_slots=2)
