@@ -11,6 +11,8 @@ token budget or a time limit.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="brand/how-it-works-dark.png"><img src="brand/how-it-works-light.png" width="100%" alt="Diagram: agent and chat clients and System One clients send their requests to callo serve, which holds a passthrough proxy and a classification engine. Both lead into one llama-server running one model. Agent traffic goes to the chat slots; classification goes to separate reserved slots, so quick questions do not wait behind long prompts."></picture>
 
+<picture><source media="(prefers-color-scheme: dark)" srcset="brand/di-chart-dark@2x.png"><img src="brand/di-chart-light@2x.png" width="100%" alt="Chart: Decision Index 0.3 public subset against mean request completion time on a log scale, with paired 95 % intervals against Clef-Flash 9B BF16. Clef 27B Q4_K_XL leads at 58.0 (8.5 s), Clef-Flash 9B BF16 scores 54.9 (2.4 s) Liquid AI's d1-3B Q4_K_M 46.1 (1.5 s) and Laya 421M F16 4.5 (220 ms). Tiel-Coder 35B-A3B rises from 38.5 with no thinking (2.2 s) to 49.0 with a 256-token think and early exit (9.7 s); Qwen3.8-Flash-Next from 47.6 (8.8 s) to 51.7 with early exit and the gate (28.5 s); Sharp-MiniCPM5-2B from 22.5 (780 ms) to 41.0 at a 1024-token think (18.7 s)."></picture>
+
 ## Features
 
 - **System One API on any chat GGUF** llama-server can serve: per-option probabilities from the model's own
