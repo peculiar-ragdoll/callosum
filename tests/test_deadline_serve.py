@@ -321,3 +321,25 @@ def test_a_met_chunked_deadline_and_a_no_deadline_request_carry_no_fallback(up):
         assert "deadline_fallback" not in entries(headers)[0]
     finally:
         srv.shutdown()
+
+
+def test_a_server_whose_first_estimate_is_too_high_stops_falling_back(up):
+    """Without a profile the prefill is first guessed at 2 ms per token: 2.5 s for this 1,260-token prompt, against
+    a 600 ms deadline, where the box really prefills it in 63 ms. Every question fell back to budget 0, and a fallback
+    runs no chunk 0, so nothing measured the prefill and the server never thought again. The fallback readouts
+    themselves prefill the prompt: after 8 of them the measured rate replaces the guess."""
+    srv, _, _, svc = live(up, think_deadline=600, reserve_ms=None)
+    body = {**BODY, "state": "word " * 1200}
+    try:
+        seen = []
+        for _ in range(10):
+            status, headers, _ = post(srv, body)
+            (e,) = entries(headers)
+            seen.append(e.get("deadline_fallback") or e["think_close"])
+            assert status == 200
+        assert seen[:8] == ["budget0"] * 8 and "budget0" not in seen[8:], seen
+        assert e["deadline_met"] is True and e["think_tokens"] > 0 and len(gens(up)) > 0
+        assert svc.estimators.prefill_rate() == pytest.approx(0.05, rel=0.3)
+        assert stats(srv)["think"]["deadline"]["prefill_ms_per_token"]["p50"] == pytest.approx(0.05, rel=0.3)
+    finally:
+        srv.shutdown()

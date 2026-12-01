@@ -74,8 +74,13 @@ class MediaTooLarge(CalloError):
     Deterministic for that request, so never a status a client retries."""
 
 
+class PromptTooLarge(CalloError):
+    """A text request whose prompt exceeds the upstream's context: HTTP 413, as `MediaTooLarge` is for a media
+    request. Deterministic for that request, so never a status a client retries."""
+
+
 class UpstreamUnavailable(CalloError):
-    """The upstream is unreachable, or answered with a 5xx (any HTTP error on the text path): HTTP 503."""
+    """The upstream is unreachable, or answered with a 5xx (any other HTTP error on the text path): HTTP 503."""
 
 
 class UpstreamRejected(CalloError):

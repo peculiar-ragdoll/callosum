@@ -35,7 +35,7 @@ BODY = {"state": "s", "questions": {"q": {"type": "choice", "criteria": {"a": "o
 
 def test_version(capsys):
     assert main(["version"]) == 0
-    assert capsys.readouterr().out.strip() == "callo 0.3.1"
+    assert capsys.readouterr().out.strip() == "callo 0.3.2"
 
 
 def test_split_passthrough_and_defaults():

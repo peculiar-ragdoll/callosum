@@ -495,6 +495,23 @@ def test_too_large_and_a_generation_timeout_release_the_deliberate_count(up):
         srv.shutdown()
 
 
+def test_a_generation_timeout_drains_its_slot_as_a_cancel_does(up):
+    """After a 504 callo has closed the socket, but llama-server runs the task on until it next polls the connection,
+    exactly as after a cancel. A client retries a 504 at once; unless the slot is draining, the retry is routed
+    straight back onto it and queues behind the abandoned generation."""
+    srv, router, _, _ = _live(up, s1_timeout=0.2, s1_slots=2)
+    try:
+        up.think_delay_s, up.think_len = 0.2, 40
+        status, headers, _ = _post(srv, {**BODY, "think_budget": 8})
+        slot = int(headers["X-Callo-Slot"])
+        assert status == 504 and router.snapshot()["draining"] == [slot] and router.counters["s1_draining"] == 1
+        up.think_delay_s = 0.0
+        status, headers, _ = _post(srv, {**BODY, "think_budget": 8})        # the retry
+        assert status == 200 and int(headers["X-Callo-Slot"]) in set(router.reserved) - {slot}
+    finally:
+        srv.shutdown()
+
+
 def test_a_deliberate_section_timeout_is_a_503_and_releases_the_deliberate_count(up):
     srv, router, _, _ = _live(up, s1_timeout=0.3)
     section = router.section(0)

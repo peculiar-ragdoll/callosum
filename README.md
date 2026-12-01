@@ -289,6 +289,6 @@ If you use Callo in your work, please cite it:
   author       = {Ishtardottir, Saga},
   year         = {2026},
   howpublished = {\url{https://github.com/peculiar-ragdoll/callosum}},
-  note         = {Software, version 0.3.1. Python package \texttt{callo}}
+  note         = {Software, version 0.3.2. Python package \texttt{callo}}
 }
 ```

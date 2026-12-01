@@ -165,10 +165,16 @@ def test_a_run_feeds_the_estimators_and_a_budget_0_first_pass_is_recorded_while_
             self.calls.append(("end", token))
             super().dispatch_end(token)
 
+        def add_prefill(self, prompt_n, prompt_ms):
+            self.calls.append(("prefill", prompt_n, prompt_ms))
+            super().add_prefill(prompt_n, prompt_ms)
+
     e.estimators = spy = Spy()
     e.answer(REQ.state, Q, id_slot=1)
-    (start, slot, est_ms), end = spy.calls
+    (start, slot, est_ms), end, (prefill, prompt_n, prompt_ms) = spy.calls
     assert (start, slot, end[0]) == ("start", 1, "end") and est_ms > 0 and spy.known(0) == 0.0
+    # the first pass's own prompt phase, once it is back: what teaches P̂'s rate when no chunk 0 ever runs
+    assert prefill == "prefill" and prompt_n > 0 and prompt_ms is not None
 
 
 def test_the_live_loop_equals_the_simulation_under_matching_timings(up):

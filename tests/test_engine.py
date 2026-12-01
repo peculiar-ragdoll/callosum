@@ -44,6 +44,7 @@ from callo.errors import (
     NoAudio,
     NoVideo,
     NoVision,
+    PromptTooLarge,
     ReadoutError,
     UpstreamRejected,
     UpstreamUnavailable,
@@ -575,6 +576,25 @@ def test_a_text_request_keeps_the_v01_mapping_every_upstream_http_error_is_unava
     with pytest.raises(UpstreamUnavailable):
         _vision_engine(Failing(_http_error(400, "Failed to load image or audio file"))).answer_request(
             {"state": "s", "questions": TWO_Q})
+
+
+def test_a_text_prompt_over_the_context_is_too_large_never_unavailable():
+    """It fails the same way on every retry, so it must not be the 503 a client retries: a 413, as the same upstream
+    error already is on the media path. Recognised by llama-server's error type or by either of its two messages."""
+    by_message = _http_error(400, "request (70000 tokens) exceeds the available context size (65536 tokens)")
+    by_type = urllib.error.HTTPError("http://up/completion", 400, "Bad Request", {}, io.BytesIO(json.dumps(
+        {"error": {"code": 400, "type": "exceed_context_size_error", "message": "the prompt is too long"}}).encode()))
+    for exc, said in ((by_message, r"upstream: request \(70000 tokens\)"), (by_type, "upstream: the prompt is too long")):
+        with pytest.raises(PromptTooLarge, match=f"the request's prompt exceeds the context size.*{said}"):
+            _vision_engine(Failing(exc)).answer_request({"state": "s", "questions": TWO_Q})
+
+
+def test_another_upstream_error_on_a_text_request_is_unavailable_and_says_what_the_upstream_said():
+    with pytest.raises(UpstreamUnavailable, match=r"llama-server unavailable: HTTP Error 500: err \(slot unavailable\)"):
+        _vision_engine(Failing(_http_error(500, "slot unavailable"))).answer_request({"state": "s", "questions": TWO_Q})
+    bare = urllib.error.HTTPError("http://up/completion", 502, "Bad Gateway", {}, io.BytesIO(b""))
+    with pytest.raises(UpstreamUnavailable, match=r"llama-server unavailable: HTTP Error 502: Bad Gateway$"):
+        _vision_engine(Failing(bare)).answer_request({"state": "s", "questions": TWO_Q})    # no body: nothing to add
 
 
 def test_an_http_error_with_a_non_json_body_still_classifies():

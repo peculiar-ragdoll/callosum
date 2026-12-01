@@ -317,6 +317,20 @@ def _take_state_media(state: Any, media: list[MediaItem]) -> Any:
 
 
 def parse_request(body: Any) -> Request:
+    """The request, or `InvalidRequest` (422). That includes valid JSON callo cannot render or digest, which is the
+    request's fault and fails the same way on every retry, so it must not surface as a 500: text holding a lone
+    surrogate (what a JavaScript string cut inside an emoji serialises to) has no UTF-8 encoding, and a value nested
+    hundreds of levels deep exhausts the recursive renderer."""
+    try:
+        return _parse_request(body)
+    except UnicodeEncodeError as e:
+        raise InvalidRequest("the request holds text that is not valid Unicode: a lone surrogate (for example half "
+                             "of an emoji)") from e
+    except RecursionError:
+        raise InvalidRequest("the request is nested too deeply to render") from None    # its traceback is the depth
+
+
+def _parse_request(body: Any) -> Request:
     if not isinstance(body, dict) or "state" not in body:
         raise InvalidRequest("request must be an object with a state")
     model = body.get("model", "kev-latest")

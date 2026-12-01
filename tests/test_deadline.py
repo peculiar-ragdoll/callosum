@@ -10,6 +10,7 @@ from callo.deadline import (
     MAX_DEADLINE_MS,
     N_MIN,
     SIM_OVERHEAD_MS,
+    WORTH,
     Chunk,
     Estimate,
     check_deadline_points,
@@ -18,6 +19,7 @@ from callo.deadline import (
     deadline_cap,
     deadline_temperature,
     feasible,
+    min_chunk,
     run_chunks,
     share_end,
     simulate,
@@ -49,18 +51,41 @@ def fake_gen(clock, *, step_ms, natural_at=None, eos=False, prefill_ms=0.0, over
 
 
 def test_the_constants_are_the_designed_values():
-    assert (ALPHA, N_MIN, C_MAX) == (0.5, 4, 256)
+    assert (ALPHA, N_MIN, WORTH, C_MAX) == (0.5, 4, 8.0, 256)
     assert (SIM_OVERHEAD_MS, MAX_DEADLINE_MS, CONTEXT_ROOM) == (5.0, 600_000, 16)
 
 
 def test_chunks_halve_with_the_time_left_and_the_trace_closes_with_deadline_below_n_min():
-    """R = 1600 ms at 10 ms/token: 80, 40, 20, 10, 5 tokens, then floor(0.5 * 50 / 10) = 2 < n_min: `deadline`."""
+    """R = 1600 ms at 10 ms/token, ô = 5: 79, 40, 19, 10, 4 tokens, then floor(0.5 * 50 / 10) = 2 < n_min = 4:
+    `deadline`."""
     clock, log = Clock(), []
-    run = run_chunks(fake_gen(clock, step_ms=10.0, log=log), lambda i, c: Estimate(0.0, 10.0, 0.0), cap=1024,
-                     share_end_ms=1600.0, reserve_ms=0.0, clock=clock)
-    assert [n for _, n, _ in log] == [80, 40, 20, 10, 5]
-    assert run.close == "deadline" and len(run.tokens) == 155 and len(run.chunks) == 5 and not run.fallback
-    assert clock.ms == 1550.0                                    # the tail given up: < n_min * d / alpha (80 ms)
+    run = run_chunks(fake_gen(clock, step_ms=10.0, overhead_ms=5.0, log=log), lambda i, c: Estimate(0.0, 10.0, 5.0),
+                     cap=1024, share_end_ms=1600.0, reserve_ms=0.0, clock=clock)
+    assert [n for _, n, _ in log] == [79, 40, 19, 10, 4]
+    assert run.close == "deadline" and len(run.tokens) == 152 and len(run.chunks) == 5 and not run.fallback
+    assert clock.ms == 1545.0                                    # the tail given up: < n_min * d / alpha + ô (85 ms)
+
+
+def test_the_shortest_chunk_worth_its_overhead_shrinks_as_decode_slows():
+    """n_min = min(N_MIN, ceil(WORTH * ô / d̂)), at least 1: 4 tokens while 4 tokens decode in under 8 ô, fewer once
+    they take longer. Never above N_MIN, whatever the overhead."""
+    at5 = {10.0: 4, 13.0: 4, 14.0: 3, 20.0: 2, 39.0: 2, 40.0: 1, 250.0: 1}
+    assert {d: min_chunk(Estimate(0.0, d, 5.0)) for d in at5} == at5
+    assert min_chunk(Estimate(0.0, 10.0, 0.0)) == 1               # no overhead: any chunk is worth it
+    assert min_chunk(Estimate(0.0, 30.0, 500.0)) == N_MIN == min_chunk(Estimate(0.0, 0.0, 5.0))
+    assert min_chunk(Estimate(0.0, 10.0, float("inf"))) == N_MIN
+
+
+def test_a_slow_decoder_thinks_on_in_short_chunks_where_it_once_closed():
+    """R = 1600 ms at 100 ms/token, ô = 5: 7, 4, 2, 1 tokens, then floor(0.5 * 175 / 100) = 0: `deadline`. With n_min
+    fixed at 4 (to 0.3.1) the trace closed after the 4-token chunk, 490 ms before the end of the share."""
+    clock, log = Clock(), []
+    run = run_chunks(fake_gen(clock, step_ms=100.0, overhead_ms=5.0, log=log), lambda i, c: Estimate(0.0, 100.0, 5.0),
+                     cap=1024, share_end_ms=1600.0, reserve_ms=0.0, clock=clock)
+    assert [n for _, n, _ in log] == [7, 4, 2, 1]
+    assert run.close == "deadline" and len(run.tokens) == 14 and clock.ms == 1420.0
+    e = Estimate(0.0, 100.0, 5.0)
+    assert chunk_size(1, 11, 1024, 490.0, e) == 2 and chunk_size(1, 13, 1024, 180.0, e) == 0
 
 
 def test_chunk_0_pays_the_prefill_and_is_at_least_one_token():

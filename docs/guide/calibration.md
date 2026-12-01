@@ -225,6 +225,10 @@ deadline point joins the pick beside the budgets (a deadline pick serves
 `--think-deadline D`; see [Think deadlines](think-budgets.md#think-deadlines)). Adding `--deadlines` or
 `--converge-probe` to a run with `--resume` is a header mismatch.
 
+The simulation runs the planner `callo serve` runs. After 0.3.1 the planner sends shorter last chunks on slow decoders
+(see [Think deadlines](think-budgets.md#think-deadlines)), so a deadline point calibrated up to 0.3.1 on a model that
+decodes below 75 tokens/s cuts earlier than the server now does: recalibrate it.
+
 ### Convergence and early exit
 
 `--converge-probe [K]` (32, 64 or 128; default 64) reads the answer every K tokens of each largest-budget trace and fits
